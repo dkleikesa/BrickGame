@@ -42,11 +42,7 @@ internal fun unpackAction(packed: Long, out: IntArray) {
     out[5] = ((packed ushr (ACTION_COORD_BITS * 5)) and ACTION_COORD_MASK).toInt()
 }
 
-/**
- * 求解器专用的动作缓冲：节点之间复用，不分配 `IntArray` / `ArrayList`。
- *
- * 动作用 [packAction] 压成 Long；典型容量 32，超过才扩容。
- */
+/** 求解器专用动作缓冲：节点间复用（动作压成 Long，典型容量 32）。 */
 internal class ActionBuffer(initialCapacity: Int = 32) {
     private var data = LongArray(initialCapacity)
     var size = 0
@@ -84,24 +80,15 @@ internal class ActionBuffer(initialCapacity: Int = 32) {
 /**
  * 方块消除游戏的提示与执行逻辑。
  *
- * 网格 grid[row][col]：BACKGROUND(0) 表示空位，其他值为方块类型。
- *
- * move（findMoves 返回）：[fromRow, fromCol, pairRow, pairCol] —— 前两个是待滑动的砖，
- * 后两个是配对砖（识别层拿到的整盘二维数组直接喂进 [findMoves] 即可）。
- * action（actionStep 入参）：[fromRow, fromCol, toRow, toCol, pairedRow, pairedCol]
+ * 网格 grid[row][col]：BACKGROUND(0) 是空位，其他值是砖的类型。
+ * move = `[fromRow, fromCol, pairRow, pairCol]`；action = move + 落点 `[toRow, toCol]`（插在中间）。
  */
 object BrickGameTipHelper {
 
     @JvmField
     var BACKGROUND = 0
 
-    /**
-     * 是否打印每一步的消除日志（默认关）。
-     *
-     * [AutoSolver] 一次求解要跑几万到几十万个节点，每个节点都会试落点、每次成功试落点都会走到
-     * [logRemove] —— 一直打就是几十万行 stdout，真机上既刷屏又把求解拖慢一个量级。
-     * 移植自原 Java 版的那行格式没动，只是加了开关（要对照原实现的输出时把它打开）。
-     */
+    /** 是否打印每步消除日志（默认关）：求解几十万节点会打出几十万行，拖慢一个量级。 */
     @JvmField
     var logRemovals = false
 
@@ -134,14 +121,10 @@ object BrickGameTipHelper {
     // ------------------------------------------------------------------
 
     /**
-     * 全部可执行动作：[fromRow, fromCol, toRow, toCol, pairRow, pairCol]。
+     * 全部可执行动作 `[fromRow, fromCol, toRow, toCol, pairRow, pairCol]`。
      *
-     * 关键点是**带着目标位置**。早先只给 [from, pair]，执行层只能拿"矩形的另一个角"去猜落点，
-     * 猜出来跟枚举时的实际目标不一致，于是出现"提示画了框、自动却判无解"。
-     *
-     * 注意 `to` **不要求当前是空位**：拖动时整条砖会被顶着走，`to` 可以是同一条线上
-     * 另一块砖此刻占着的格子（那块砖被顶开后落位）。所以"落点必须是空的"这种推测是错的，
-     * 能不能走一律以 [actionStep] 的判定为准。
+     * 必须带着落点返回：只给 from/pair 时执行层只能猜落点，会出现"提示画了框、自动却判无解"。
+     * `to` 不要求当前是空位（拖动会顶着整条砖走），能否执行一律以 [actionStep] 判定为准。
      */
     fun findActions(grid: Array<IntArray>): List<IntArray> {
         val near = Nearest(grid.size, grid[0].size)
@@ -156,12 +139,7 @@ object BrickGameTipHelper {
         return out
     }
 
-    /**
-     * 求解器专用入口：最近邻索引表 + 动作缓冲都由调用方复用，热点路径零分配。
-     *
-     * 旧实现每个节点要扫 450 多次"到最近非空"；现在先建表，再按"空格 + 左右/上下
-     * 最近砖"反查生成动作，动作直接压成 Long 写进 [out]。
-     */
+    /** 求解器专用入口：最近邻表 + 缓冲由调用方复用，热点路径零分配。 */
     internal fun findActionsInto(grid: Array<IntArray>, near: Nearest, out: ActionBuffer) {
         val rows = grid.size
         val cols = grid[0].size
@@ -472,13 +450,8 @@ object BrickGameTipHelper {
     fun firstHint(grid: Array<IntArray>): BrickMove? = hints(grid).firstOrNull()
 
     /**
-     * 把 [findMoves] 给出的候选补全为可直接喂给 [actionStep] 的 6 元动作。
-     *
-     * 落点**不由这里猜**：同一对砖经常有好几种可行的拖动方案（拖其中任意一块、拖多远），
-     * 全部由 [findActions] 枚举好 —— 这里只按配对把动作捞出来，挨个用 [actionStep] 试到能行为止。
-     * 落点是不是空位也不预设：拖动时整条砖会被顶着走，落点可能是别的砖正占着的格子。
-     *
-     * @return `[fromRow, fromCol, toRow, toCol, pairedRow, pairedCol]`，一个都试不成返回 null。
+     * 把 [findMoves] 的候选补全成 6 元动作：落点不在这里猜，从 [findActions] 里按配对捞出来试。
+     * @return `[fromRow, fromCol, toRow, toCol, pairedRow, pairedCol]`，都试不成返回 null。
      */
     fun resolveAction(grid: Array<IntArray>, move: IntArray): IntArray? {
         val fromRow = move[0]
@@ -520,11 +493,9 @@ object BrickGameTipHelper {
     // ------------------------------------------------------------------
 
     /**
-     * @param action [fromRow, fromCol, toRow, toCol, pairedRow, pairedCol]
-     * @param checkTerminal 是否在最后判"这步之后还有没有动作 / 是否已清空"。
-     *   提示与执行层要这个结论（GAME_SUCCESS / GAME_FAIL）；求解器内部**不要**：
-     *   它把 GAME_FAIL 也当可走，终局由下一层 `moves()` 自然判空。关掉后每节点从
-     *   1+C 次全盘 [findActions] 降到 1 次（C = 候选动作数）。
+     * @param action `[fromRow, fromCol, toRow, toCol, pairedRow, pairedCol]`
+     * @param checkTerminal 是否在最后判"还有没有动作 / 是否已清空"。求解器内部必须关：
+     *   它把 GAME_FAIL 也当可走，关掉后每节点从 1+C 次全盘 [findActions] 降到 1 次。
      * @return GAME_SUCCESS / ACTION_SUCCESS / GAME_FAIL 或各类负数错误码
      */
     fun actionStep(

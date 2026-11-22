@@ -6,13 +6,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * `BrickGame-Tool/tile_recognizer.py` 里"纯数学"部分的 Kotlin 等价实现：把一维投影信号解成网格。
+ * `BrickGame-Tool/tile_recognizer.py` 中纯数学部分的 Kotlin 等价实现：把一维投影解成网格。
  *
- * 放在 commonMain 而不是 androidMain，是为了这些数值逻辑能在 JVM 上直接单测
- * （像素操作在 androidMain：定位由 YOLO 出网格，裁格走纯 Kotlin 的重采样）。
- *
- * 与 Python 版逐句对应：`detrend` / `fundamental_pitch` / `lattice_phase` / `longest_run` /
- * `refine_lines` / `trim_board_extent`。所有边界行为（取首个极值、`win|1` 强制奇数等）都保留。
+ * 放 commonMain 是为了能在 JVM 上单测；边界行为与 Python 版逐句对应。
  */
 object LatticeMath {
 
@@ -35,12 +31,10 @@ object LatticeMath {
     }
 
     /**
-     * 减去滑动平均 = 高通滤波。不做这步，投影里的缓慢趋势会让自相关在小滞后上就很高，
-     * 周期会被误判成 min_pitch。
+     * 减去滑动平均 = 高通滤波；不做的话缓慢趋势会让周期被误判成 min_pitch。
      *
-     * 等价于 Python 的 `np.pad(sig, pad, "edge")` + 盒子卷积 + 取中段。**窗口越界时用边缘值补足，
-     * 宽度恒为 win** —— 早期实现把窗口缩窄到有效区间再求均值，中间区域一致所以真棋盘测不出来，
-     * 但低频占主导的画面（app 自身界面、无周期画面）会把自相关整个带偏，实测周期从 248 退化成 12。
+     * 窗口越界时必须用边缘值补足、宽度恒为 win：缩窄窗口会让低频占主导的画面把自相关带偏
+     * （实测周期从 248 退化成 12）。
      */
     fun detrend(sig: DoubleArray, win: Int): DoubleArray {
         val w = max(5, win or 1)          // |1 保证奇数，与 Python 一致
@@ -96,14 +90,11 @@ object LatticeMath {
     }
 
     /**
-     * 用"砖块是方的 → x/y 周期必然接近"这个先验，把取歪的大周期除回基波。
+     * 用"砖块是方的 → x/y 周期必然接近"把取歪的大周期除回基波。
      *
-     * 自相关取到 2/3 倍谐波时，两个周期会差出 2~3 倍（真机实测：行周期 307 = 3×102，
-     * 走完一回合后行投影周期变弱，3 倍峰就赢了）。不修正的话网格会被切成棋盘左上角
-     * 一小块（6×6），提示全错。
-     *
-     * @param tolerance 认为"除回去了"的相对容差
-     * @return 修正后的 (px, py)；两边本来就接近、或除不回去时原样返回
+     * 自相关取到 2/3 倍谐波时两轴周期会差 2~3 倍（实测行周期 307 = 3×102），
+     * 不修正网格会被切成 6×6 一小块。
+     * @return 修正后的 (px, py)；本来就接近或除不回去时原样返回
      */
     fun reconcilePitches(
         px: Int,

@@ -3,31 +3,11 @@ package com.qcmian.brickgame.algorithm
 import kotlin.random.Random
 
 /**
- * 自动通关求解器。
+ * 自动通关求解器（DFS + 死表 + 随机走法序 + 重启）。
  *
- * ## 为什么是"DFS + 置换表 + 随机走法序 + 重启"
- *
- * 1. **状态图是 DAG**：每一步 [BrickGameTipHelper.actionStep] 必然消掉 2 块砖，砖数严格递减，
- *    永远回不到同一个盘面。所以「从这盘无解」这个结论可以安全缓存（置换表），不会因为环而误判。
- * 2. **穷举能证无解**：实测 14×10 的盘面可达状态大多只有几百到几万个，穷举一遍很便宜。
- *    这个结论是刚需 —— 无解就得洗牌，不能像 Beam Search 那样把"没搜到"当成"无解"。
- * 3. **走法排序必须随机**：曾经按「走完后可行动作数降序」排，结果是个陷阱 ——
- *    它专门把人往"看着能动、实则必死"的大死区里带（51 盘里 3 盘烧到 20 万节点、最慢 88 秒）。
- *    换成随机序 + 小预算重启后，同样这 51 盘全部给出确定结论，平均 504ms、最慢 5.4s。
- * 4. **随机序不能只跑一次**：单次随机序方差极大（有的盘 71 节点就出解，有的要 2 万节点），
- *    重启正好抹平这个方差。而"任一尝试若在预算内穷举完"依旧保留了证无解的能力。
- *
- * ## 用法
- *
- * ```
- * when (val r = AutoSolver.solve(grid, AutoSolver.Config.DEFAULT)) {
- *     is AutoSolver.Outcome.Solved -> r.steps     // 完整动作序列，按顺序执行
- *     is AutoSolver.Outcome.Inconsistent -> /* 某类砖块奇数个：识别/框重复，先刷新 */ Unit
- *     AutoSolver.Outcome.Unsolvable -> /* 这盘必死：洗牌 */ Unit
- *     is AutoSolver.Outcome.MemoryLimited -> /* 死表到顶：加大内存或洗牌 */ Unit
- *     is AutoSolver.Outcome.Unknown -> /* 预算烧完还没结论：退化成贪心走一步 */ Unit
- * }
- * ```
+ * - [BrickGameTipHelper.actionStep] 每步必消 2 块砖，状态图是 DAG，所以"这盘无解"可以安全入表；
+ * - 走法序必须随机：按启发式排序会把搜索带进"看着能动、实则必死"的死区；
+ * - 单次随机序方差大，靠小预算多次重启抹平，且任一尝试穷举完就仍能证明无解。
  */
 object AutoSolver {
 
@@ -179,15 +159,11 @@ object AutoSolver {
     }
 
     /**
-     * 多线程共享的死表。
+     * 多线程共享的死表：并行分片的**后继盘面会重合**（消 A 再消 B 与反过来落到同一张盘），
+     * 各持一张等于重复搜索。
      *
-     * 为什么要共享：按第一手把盘面切成几个任务并行搜索时，不同任务的**后继盘面会重合**
-     * （消 A 再消 B 与消 B 再消 A 落到同一张盘）。各自持表等于把这份重合重复算一遍 ——
-     * 实测切成 4 个任务后总搜索量是单线程的 1.34 倍，共享一张表能把这份重复吃回去。
-     *
-     * 并发策略：定长、只增不清。装满了就不再记新状态（读仍然有效）——
-     * 别的线程正在用这张表，整表清空会让他们读到"全空"，等于集体失忆。
-     * 少了剪枝只是慢一点，结论不受影响。
+     * 定长、只增不清：装满了就不再记新状态（别人正在读，整表清空等于集体失忆）；
+     * 少剪枝只是慢一点，不影响结论。
      */
     class SharedDeadTable(val slots: Int) {
 
@@ -197,13 +173,7 @@ object AutoSolver {
 
         private val table = AtomicLongTable(slots)
 
-        /**
-         * 已写入的槽数。用来判断"满了没有"。
-         *
-         * 为什么必须显式记：开放寻址判定"不在表里"只能靠撞到空槽。表满之后一个空槽都没有，
-         * 每次未命中都要把整张表扫一遍（实测 2621 万槽时 21 ms/次，吞吐从 5 万/秒掉到 20/秒）。
-         * 有了计数就能在满的瞬间停手，不会退化。
-         */
+        /** 已写入的槽数：表满后每次未命中都要扫全表（实测吞吐掉三个量级），靠它提前停手。 */
         private val count = java.util.concurrent.atomic.AtomicInteger(0)
 
         /** 当前已占用槽数，给进度/诊断用。 */
@@ -261,12 +231,7 @@ object AutoSolver {
     private const val SOLVED = -1L
     private const val STOP = -2L
 
-    /**
-     * 置换表最多用多少槽。槽数按节点预算的 2 倍取 2 的幂，载入到一半就清空。
-     *
-     * 单槽 16 B（两个 Long 指纹），12 万节点预算约 4 MB，50 万约 16 MB。
-     * 清空只损失剪枝（部分死区被重搜），不影响结论正确性 —— 这是内存的硬保险。
-     */
+    /** [FingerprintSet] 的分段数（分段是为了扩容时不必整表重建）。 */
     private const val SEGMENTS = 64
 
     private const val MAX_DEAD_SLOTS = 1 shl 25   // 32M 槽 × 8B = 256MB 上限（64-bit 指纹）
@@ -278,12 +243,7 @@ object AutoSolver {
         return true
     }
 
-    /**
-     * 一次尝试（一个固定的随机种子）。
-     *
-     * 递归深度 ≤ 砖数/2（14×10 满盘 = 70），每条递归层用一块**固定复用**的棋盘，
-     * 避免每层都新建二维数组 —— 实测这是单节点耗时里占比最大的分配开销。
-     */
+    /** 一次尝试（一个固定种子）。递归深度 ≤ 砖数/2，每层用一块复用的棋盘，避免每层新建数组。 */
     private class Search(
         private val rows: Int,
         private val cols: Int,
@@ -331,16 +291,10 @@ object AutoSolver {
         }
 
         /**
-         * 已证"从这里走不出解"的盘面，存 64-bit 指纹。
+         * 自己的死表（非共享时用）：存 64-bit 指纹，8 B/状态，按装载率自动翻倍扩容。
          *
-         * 每状态 8 B，比 String key 的 ~340 B 省 40 倍；同样内存装的状态数是 128-bit 的 2 倍
-         * （这是"上千万状态"那类盘唯一装得下的办法）。
-         * 代价是哈希碰撞：碰撞只多剪枝 → 理论上可能把有解判成无解。碰撞概率 ≈ n²/2⁶⁵，
-         * 一千万状态约 3e-6、一亿状态约 3e-4 —— 对"宁可多算一会儿"的定位足够低。
-         */
-        /**
-         * 自己的死表（非共享时用）。初始按 4M 槽起，之后按装载率自动翻倍，
-         * 不再有"满了清空"这条路径 —— 清表等于把已经花掉的搜索量扔掉重算。
+         * 用指纹的代价是碰撞：碰撞只多剪枝，理论上可能把有解判成无解，但概率 ≈ n²/2⁶⁵
+         * （千万状态约 3e-6），对"宁可多算一会儿"的定位足够低。
          */
         private val dead: FingerprintSet? =
             if (sharedDead == null) FingerprintSet(minOf(deadCapacity, 1 shl 22)) else null
@@ -451,20 +405,11 @@ object AutoSolver {
         }
 
         /**
-         * 全部合法动作：**直接用 [BrickGameTipHelper.findActionsInto] 的打包动作**。
+         * 全部合法动作，直接取 [BrickGameTipHelper.findActionsInto] 的打包动作（与提示层同源）。
          *
-         * 以前这里还会对每个候选动作 copy 整盘到探针盘、再用 [BrickGameTipHelper.actionStep]
-         * 试一遍，确认合法后才进 [dfs]；而 [dfs] 落子时又 copy + actionStep 一次。
-         * 实测 findActions 的候选在 10 万张随机盘面上都没有非法动作（约 120 万个候选），
-         * 所以把校验挪到 [dfs] 落子那一次：合法就继续，非法就跳过。
-         *
-         * 为什么要改掉"自己推落点"：这里原来只对 `findMoves` 的配对重推矩形两个角，
-         * 还额外要求**落点当前是空位**。但拖动时整条砖会被顶着走，落点完全可以是别的砖
-         * 此刻占着的格子 —— 这种走法全被判非法，于是可解盘被穷举成"确定无解"
-         * （4x3 的最小反例见 AutoSolverAgreementTest）。提示层一直走 findActions，
-         * 所以现场表现就是"提示能消、自动却报无解"。现在两边共用同一份动作。
+         * 别改成"自己推落点 + 要求落点是空位"：拖动会顶着整条砖走，落点可以是别的砖占着的格子，
+         * 那样可解盘会被穷举成"确定无解"（反例见 AutoSolverAgreementTest）。合法性只由 [dfs] 落子时判。
          */
-        /** 动作写进本层复用的缓冲，返回本节点可选动作数。 */
         private fun moves(grid: Array<IntArray>, depth: Int): Int {
             val buffer = actionBuffers[depth]
             BrickGameTipHelper.findActionsInto(grid, near, buffer)
@@ -580,13 +525,8 @@ object AutoSolver {
         }
 
         /**
-         * 盘面的 64-bit 指纹。
-         *
-         * 直接扫原盘面，不生成中间数组 —— 这是它比“打包 key”更省时间的地方。
-         * 求解只关心“同款同号”，与类别 id 的具体值无关，所以直接拿原值参与混合即可。
-         *
-         * 每格混一次 FNV 乘法，末尾再做一次 64-bit 雪崩（xor-shift + 乘法），
-         * 让低位也参与索引计算 —— 索引只取低位，不雪崩的话相邻盘面会撞在同一段探测链上。
+         * 盘面 64-bit 指纹：直接扫原盘面不建中间数组。
+         * 末尾必须雪崩（xor-shift + 乘法）：索引只取低位，不雪崩的话相邻盘面会挤在同一条探测链上。
          */
         private fun fingerprint(grid: Array<IntArray>): Long {
             var h = -0x340d631b7bdddcdbL
@@ -604,13 +544,10 @@ object AutoSolver {
         }
 
         /**
-         * 分段可扩容的指纹表 —— 不截断、不清空、不丢条目。
+         * 分段可扩容的指纹表：不截断、不清空。
          *
-         * 为什么分段：单张表扩容要整表翻倍，大表那一刻新旧同时存在（25 GB → 75 GB 峰值），
-         * 而且 LongArray 长度上限 2^31-1，超过直接分配不出来。切成 64 段后每段独立扩容，
-         * 峰值只有"一段"的 1.5 倍。
-         *
-         * 段内线性探测，装载 0.9 翻倍（留 10% 空槽，否则查不到时要扫完整个段）；8 B/条。
+         * 分段是因为整表翻倍时新旧会同时存在（峰值 3 倍），且 LongArray 长度上限 2^31-1。
+         * 段内线性探测，装载 0.9 就翻倍（必须留空槽，否则查不到要扫完整个段）；8 B/条。
          */
         private class FingerprintSet(initialCapacity: Int) {
 

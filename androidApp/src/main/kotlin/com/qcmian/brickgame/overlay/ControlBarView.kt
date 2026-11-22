@@ -10,20 +10,12 @@ import android.view.MotionEvent
 import android.view.View
 
 /**
- * 屏幕最底部的控制条（独立悬浮窗，**可触摸**）。
+ * 屏幕最底部的控制条（独立悬浮窗，可触摸）。
  *
- * 为什么单独一个窗口：主提示层要整屏覆盖且 `FLAG_NOT_TOUCHABLE`（触摸全穿透给游戏），
- * 而这里必须能点按钮，两者的窗口标志互斥，只能拆成两个窗口。
+ * 必须与提示层分两个窗口：提示层整屏且 `FLAG_NOT_TOUCHABLE`，这里要能点按钮，窗口标志互斥。
+ * 自己画而不用平台控件：无障碍服务的 Context 不是 Activity，主题解析容易踩坑。
  *
- * 自己画而不是用 Button：无障碍服务的 Context 不是 Activity，拿不到 Activity 主题，
- * 用平台控件容易踩主题解析的坑；纯 onDraw + onTouchEvent 反倒更可控。
- *
- * 布局分两行：
- *  - 上行：提示文字 + 状态小字（占满整宽，不再被按钮挤）；
- *  - 下行：快速模式开关 → 自动通关开关 → 信息开关（网格 + 类别号一起）→ 刷新。
- *
- * 为什么拆成两行：加上「自动」以后这一排控件在窄屏（360dp 甚至 320dp）上会把提示文字
- * 挤到只剩几十 dp。控件单独一行之后，文字与按钮互不抢占。
+ * 布局两行：上行提示文字 + 状态；下行四个开关 + 刷新。拆两行是为了窄屏上文字不被按钮挤扁。
  */
 class ControlBarView(context: Context) : View(context) {
 
@@ -70,12 +62,7 @@ class ControlBarView(context: Context) : View(context) {
             invalidate()
         }
 
-    /**
-     * 本帧各段耗时，**独立显示在状态行最右侧**。
-     *
-     * 单独一个字段而不是拼进 statusText：自动模式会不停改写状态行（求解中／第 k 步），
-     * 拼在里面一转眼就被覆盖，用户根本看不到。
-     */
+    /** 本帧耗时，单独放最右侧：自动模式会不停改写状态行，拼进去转眼就被覆盖。 */
     var timingText: String = ""
         set(value) {
             field = value
@@ -89,12 +76,7 @@ class ControlBarView(context: Context) : View(context) {
             invalidate()
         }
 
-    /**
-     * "自动"的显示状态。
-     *
-     * **由会话回写**，不是"点了就翻"：自动可能自己停下来（通关 / 无解 / 手势没生效），
-     * 只看按钮的本地状态会跟真实运行对不上。
-     */
+    /** "自动"的显示状态：由会话回写，因为自动可能自己停下（通关/无解）。 */
     var autoOn: Boolean = false
         set(value) {
             field = value
@@ -104,8 +86,7 @@ class ControlBarView(context: Context) : View(context) {
     private val density = resources.displayMetrics.density
     private fun dp(v: Float) = v * density
 
-    // 一行布局：5（上留白）+ 11（文字行）+ 3 + 17（控件行）+ 6（下留白）≈ 42。
-    // 两行太占竖屏空间，会压到游戏底部的道具栏；控件行也比常规按钮矮 1/3。
+    // 总高 ≈ 42：再高会压到游戏底部道具栏，控件行也比常规按钮矮 1/3
     private val heightPx = dp(42f).toInt()
     private val padding = dp(8f)
     private val topPadding = dp(5f)
@@ -266,11 +247,7 @@ class ControlBarView(context: Context) : View(context) {
         canvas.drawText(label, rect.centerX(), baseline, buttonText)
     }
 
-    /**
-     * 开关（**不是按钮**，是按状态显形的 toggle）：左边一条轨道 + 滑块，右边标签。
-     * 亮蓝轨道 + 滑块靠右 = 开，深灰轨道 + 滑块靠左 = 关；按住时加一层浅底衬。
-     * 命中区是整块（含标签），点哪都算。
-     */
+    /** 开关：左轨道 + 滑块，右标签；命中区是整块（含标签）。 */
     private fun drawToggle(canvas: Canvas, bounds: RectF, label: String, on: Boolean, isPressed: Boolean) {
         if (isPressed) {
             rect.set(bounds)

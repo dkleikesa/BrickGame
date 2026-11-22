@@ -22,14 +22,12 @@ import com.qcmian.brickgame.vision.TileClassifier
 import java.util.concurrent.Executor
 
 /**
- * 截屏 + 悬浮窗的载体。
+ * 截屏 + 悬浮窗的载体，同时是实现手势的出口。
  *
- * 为什么走无障碍而不是 MediaProjection：
- *  - `takeScreenshot` 静默截屏，没有"开始录屏"的系统弹窗；
- *  - 悬浮窗可用 `TYPE_ACCESSIBILITY_OVERLAY`，连 `SYSTEM_ALERT_WINDOW` 都不用申请。
- * 代价是要求 API 30+，且用户要在系统设置里手动开启本服务。
+ * 走无障碍而不是 MediaProjection：`takeScreenshot` 静默截屏无弹窗，悬浮窗可用
+ * `TYPE_ACCESSIBILITY_OVERLAY` 不需要 `SYSTEM_ALERT_WINDOW`；代价是 API 30+ 且要用户手动开启。
  *
- * 悬浮窗层级在锁屏之上，所以这里还盯着亮灭屏：[onScreenOff] 收窗口、解锁再挂回来。
+ * 悬浮窗层级在锁屏之上，所以这里盯着亮灭屏：锁屏收窗口、解锁挂回。
  */
 class BrickGameAccessibilityService : AccessibilityService(), ScreenshotProvider, GestureExecutor {
 
@@ -41,12 +39,7 @@ class BrickGameAccessibilityService : AccessibilityService(), ScreenshotProvider
     /** `dispatchGesture` 只收 Handler（`takeScreenshot` 收的是 Executor），单独留一个主线程 Handler。 */
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /**
-     * 锁屏期间把悬浮窗收掉。
-     *
-     * 无障碍悬浮窗（以及降级用的应用上层悬浮窗）层级**在锁屏之上**：锁屏后提示框照样画在锁屏画面上，
-     * 控制条也还在、还能点到 —— 权限给高了。所以锁屏就摘窗口，解锁再原样挂回（会话不动）。
-     */
+    /** 锁屏期间把悬浮窗收掉（窗口层级在锁屏之上，不收就等于画在锁屏上）；解锁原样挂回。 */
     private val lockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -240,11 +233,7 @@ class BrickGameAccessibilityService : AccessibilityService(), ScreenshotProvider
         }
     }
 
-    /**
-     * 自动运行的手势出口：`dispatchGesture` 合成一次滑动，**到落点按住 [holdMs] 再抬手**。
-     *
-     * 用于"两块没有对齐"的情况：把一块砖滑到落点，靠游戏自己判定对齐后消除。
-     */
+    /** 把一块砖滑到落点（到底后按住 [holdMs] 再抬手），靠游戏自己判定对齐后消除。 */
     override fun swipe(
         x1: Float, y1: Float, x2: Float, y2: Float,
         durationMs: Long, holdMs: Long, onDone: (Boolean) -> Unit,
@@ -267,17 +256,11 @@ class BrickGameAccessibilityService : AccessibilityService(), ScreenshotProvider
         holdMs > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
 
     /**
-     * 滑到位之后**手指不抬、原地停 holdMs**，再抬手。
+     * 滑到落点后按住 [holdMs] 再抬手。
      *
-     * 为什么必须拆两段：无障碍手势的 MOVE 是按**路径长度**匀速插值的，时长与路径长度成正比 ——
-     * 终点之后没有长度，也就没有时间，一条 stroke 里根本表达不出"停住"。所以第一段用
-     * willContinue=true 走到落点（不抬手），紧接着派一条 continueStroke 在原地按住 holdMs。
-     *
-     * 时序：续接段是**排队**的，会在第一段结束时接上；startTime 用 0 表示"紧接着上一段"。
-     * 回调只挂在续接段上（带 willContinue 的第一段不会走 onCompleted）。
-     *
-     * 失败兜底：第一段派发被拒就直接 onDone(false)；续接段被拒时只能记日志 ——
-     * 指针还按着，系统会在这个手势超时后自行取消，我们没有"强行抬手"的接口。
+     * MOVE 按路径长度匀速插值，终点后没有长度就没有时间，一条 stroke 表达不出"停住"，
+     * 所以拆两段：willContinue 走到落点（不抬手）+ continueStroke 原地停住（startTime=0 表示紧接着）。
+     * 回调只挂在续接段上；续接段被拒只能记日志（指针还按着，等系统超时取消）。
      */
     private fun dispatchSwipeWithHold(
         x1: Float, y1: Float, x2: Float, y2: Float,
@@ -309,15 +292,10 @@ class BrickGameAccessibilityService : AccessibilityService(), ScreenshotProvider
     }
 
     /**
-     * 一次独立手势的公共出口。
+     * 独立手势的公共出口。
      *
-     * 几个必须踩对的点：
-     *  - 需要无障碍配置里声明 `android:canPerformGestures="true"`（见 res/xml/brickgame_accessibility.xml），
-     *    没声明的话 [dispatchGesture] 直接返回 false；
-     *  - 坐标必须是**屏幕绝对坐标**，调用方给的就是截图坐标（全屏截图，1:1 对齐）；
-     *  - 回调走 [mainHandler]：`dispatchGesture` 的回调线程不定，而回调会去改悬浮窗，
-     *    统一挪回主线程。回调**可能永远不来**（游戏抢焦点、系统手势冲突），
-     *    所以自动运行的循环另挂了一道看门狗，别只指望这个回调（见 `HintSession.playAction`）。
+     * 前提：配置里声明 `canPerformGestures`（否则直接返回 false）；坐标是屏幕绝对坐标（与全屏截图 1:1）。
+     * 回调挪回主线程，且可能永远不来，所以自动运行的循环另挂看门狗（见 `HintSession.playAction`）。
      */
     private fun dispatch(gesture: GestureDescription, what: String, onDone: (Boolean) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
@@ -343,11 +321,7 @@ class BrickGameAccessibilityService : AccessibilityService(), ScreenshotProvider
         }
     }
 
-    /**
-     * 加载 assets 里的身份模型（[variant] 决定哪一套）。
-     *
-     * 只在 worker 线程真正用到时才构造（见 [HintSession.acquireClassifier]），这里不挡主线程。
-     */
+    /** 加载身份模型（只在 worker 线程首次用到时调用，见 [HintSession.acquireClassifier]）。 */
     private fun buildClassifier(variant: ModelVariant): TileClassifier =
         TfliteTileClassifier.load(this, variant)
 

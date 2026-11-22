@@ -11,21 +11,13 @@ import android.view.WindowManager
 
 /**
  * 两个悬浮窗的载体：
- *  - **提示层**（[HintOverlayView]）：整屏、`FLAG_NOT_TOUCHABLE`，触摸全穿透给游戏；
- *  - **控制条**（[ControlBarView]）：贴屏幕最底部、可触摸，提供手动刷新与关闭，并显示提示信息。
+ *  - 提示层（[HintOverlayView]）：整屏、`FLAG_NOT_TOUCHABLE`，触摸全穿透；
+ *  - 控制条（[ControlBarView]）：贴底、可触摸，承载按钮与状态文字。
  *
- * ## 窗口类型（踩过坑，别乱改）
- * 首选 `TYPE_ACCESSIBILITY_OVERLAY`：无障碍服务专属类型，**不需要** `SYSTEM_ALERT_WINDOW`，
- * 也不弹"在其他应用上层显示"的授权页。设计上就是冲这个来的。
+ * 窗口类型走降级链：先用 `TYPE_ACCESSIBILITY_OVERLAY`（不需要 SYSTEM_ALERT_WINDOW），
+ * 真机实测它会抛 BadTokenException，此时若已授权"显示在其他应用上层"就改用 `TYPE_APPLICATION_OVERLAY`。
  *
- * 但实测它并不总被放行：真机上 `addView` 会抛
- * `BadTokenException: Unable to add window -- token null is not valid`。
- * 所以这里改成**降级链**——无障碍类型挂不上、且用户已授权"显示在其他应用上层"时，
- * 自动改用 `TYPE_APPLICATION_OVERLAY`。每一路的成败都打日志（tag `OverlayController`），
- * 真机上跑一次看 logcat 就知道这台设备吃哪一路。
- *
- * 还有一条：这里**必须用 Service 自己的 Context**，不能用 `applicationContext` ——
- * 后者挂无障碍悬浮窗根本拿不到合法窗口 token（同样的 BadTokenException）。
+ * 必须用 Service 自己的 Context：`applicationContext` 拿不到合法窗口 token。
  */
 class OverlayController(context: Context) {
 
@@ -85,12 +77,7 @@ class OverlayController(context: Context) {
             barView.onToggleAuto = value
         }
 
-    /**
-     * 把"自动"开关同步到控制条。
-     *
-     * 必须由会话回写：自动可能**自己停下来**（通关 / 无解 / 手势没生效），
-     * 光靠用户点按钮的状态会跟真实运行状态对不上。
-     */
+    /** 同步"自动"开关：自动可能自己停下（通关/无解），必须由会话回写而不是按按钮状态。 */
     fun setBarAuto(on: Boolean) {
         barView.autoOn = on
     }
@@ -143,11 +130,8 @@ class OverlayController(context: Context) {
     }
 
     /**
-     * 锁屏时把两个窗口都摘掉。
-     *
-     * 无障碍悬浮窗（以及降级用的应用上层悬浮窗）层级**在锁屏之上**：锁屏后提示框照样画在锁屏画面上，
-     * 控制条也还在、还能点到。所以锁屏就摘窗口，解锁后 [resumeAfterUnlock] 原样挂回 ——
-     * 只动窗口，不动会话、也不清 [HintOverlayView.frame]，解锁回来还是上一帧的结果。
+     * 锁屏时摘掉两个窗口（窗口层级在锁屏之上），解锁后 [resumeAfterUnlock] 原样挂回。
+     * 只动窗口：会话与上一帧都留着。
      */
     fun suspendForLock() {
         if (suspended) return
@@ -191,18 +175,11 @@ class OverlayController(context: Context) {
     }
 
     /**
-     * 刷新（截屏 + 分析）期间把提示层藏起来（只改可见性，不摘窗口）。
+     * 刷新期间藏起提示层（只改可见性）：提示框会污染截图——强边缘带偏标定、红色改变砖色。
+     * 控制条不藏（在棋盘外，用户还要点它）。可见性由调用方管。
      *
-     * 上一帧画在屏幕上的提示框会进本次截图：框边的强边缘会带偏标定，
-     * 50% 的红色也会改变砖块颜色、影响识别。控制条**不藏** —— 它在棋盘外面，
-     * 而且用户要靠它点「刷新」。
-     *
-     * 可见性由调用方管：刷新一开始就是 `false`，算出新结果才 `true`
-     * （见 `HintSession.captureFrame` / `handle`）—— 分析那几秒屏幕上什么都不画，
-     * 免得把上一帧的过期提示当成新结果看。
-     *
-     * **注意这是异步生效的**：`setVisibility(GONE)` 只是排了一次重绘，当帧屏幕上还留着提示框。
-     * 调用方必须等一两帧再截屏，否则会把提示框一起截进去（见 `HintSession.HINT_HIDE_SETTLE_MS`）。
+     * 注意是异步生效的：`setVisibility(GONE)` 只排了一次重绘，调用方要等一两帧再截
+     * （见 `HintSession.HINT_HIDE_SETTLE_MS`）。
      */
     fun setHintLayerVisible(visible: Boolean) {
         hintView.visibility = if (visible) View.VISIBLE else View.GONE
@@ -289,14 +266,8 @@ class OverlayController(context: Context) {
     }
 
     /**
-     * 控制条的窗口：可触摸，所以**必须避开系统手势区**。
-     *
-     * 两个关键点，少一个都会把"上滑回桌面/多任务"吃掉（真机踩过）：
-     *  1. 不加 `FLAG_LAYOUT_NO_LIMITS`，并且视图高度只算内容；
-     *  2. 用 [navBarHeight] 把窗口整体上移，停在导航栏/手势条上沿。
-     *
-     * [BAR_GAP_DP] 是控制条与导航栏上沿之间留的空隙：以前是往下压 10dp，
-     * 在全面屏手势条上会盖住上滑区域（实测真机挡住了手势条），现在改成往上留 8dp。
+     * 控制条窗口：可触摸，必须避开系统手势区——不加 `FLAG_LAYOUT_NO_LIMITS`、高度只算内容，
+     * 再用 [navBarHeight] 整体上移；压到手势条上会把"上滑回桌面"吃掉。
      */
     private fun barParams(type: Int): WindowManager.LayoutParams =
         WindowManager.LayoutParams(

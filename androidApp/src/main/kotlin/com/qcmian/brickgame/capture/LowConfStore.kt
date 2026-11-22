@@ -14,13 +14,8 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * 低置信度帧留档：模型对某些格子没把握时，把这一帧**原图 + 识别结果**写进
- * `debug-frames/low-conf/`，事后拿去补标注重训。
- *
- * 为什么连原图一起存：模型优化要的是"当时屏幕上的样子"，只有矩阵文件没法补标注。
- * 一对文件同名（`lowconf_MMdd-HHmmss.png/.txt`），txt 里写明可疑格子、相似度和整盘矩阵。
- *
- * 也管"一共存了多少张"（主页状态行）和"打包分享"（主页按钮，走系统分享）。
+ * 帧留档：模型没把握 / 定位失败 / 求解失败时把原图 + 现场写进 `debug-frames/`，用于补标注重训。
+ * 必须连原图一起存 —— 只有矩阵文件没法补标注。也管计数与打包分享。
  */
 object LowConfStore {
 
@@ -115,14 +110,7 @@ object LowConfStore {
         }
     }
 
-    /**
-     * 存一帧"没定位到棋盘"的原图（`debug-frames/scan-fail/`）。
-     *
-     * 为什么要单独留这一份：识别失败以前在磁盘上是**完全看不见**的 —— 只有界面上一句
-     * "未识别到棋盘"，调标定只能靠猜。成功帧有低置信度留档，失败帧一张不落，于是每次
-     * 都是"用户说 50% 失败、手上没有一张失败图"。文件名前缀同 lowconf_ + 时间戳，
-     * 与同刻的 logcat（YoloBoardDetector 那条 定位/残差 诊断）按时间对上即可定位原因。
-     */
+    /** 存一帧"没定位到棋盘"的原图（`debug-frames/scan-fail/`），原因写进同名 txt。 */
     fun saveScanFail(context: Context, bitmap: Bitmap, reason: String? = null) {
         val dir = ensureDir(context, SCAN_FAIL_DIR) ?: return
         val now = Date()
@@ -148,13 +136,9 @@ object LowConfStore {
     }
 
     /**
-     * 存一帧"求解没算完"的原图 + 现场（${""}debug-frames/solve-fail/${""}）。
-     *
-     * 为什么单独留：超预算 / 死表满 / 无解以前只在 logcat 里留一行字，事后既看不到当时
-     * 屏幕上是什么样，也分不清"盘面太大算不动"和"识别错了才无解"。图 + 盘面矩阵一起存，
-     * 这两种原因才能分开看。
-     *
-     * @param bitmap 最近一帧原图，可为 null（位图已被回收时只写 txt）
+     * 存一帧"求解没算完"的原图 + 盘面（`debug-frames/solve-fail/`）：两者一起才分得清
+     * "盘面太大算不动"和"识别错了才无解"。
+     * @param bitmap 可为 null（已回收时只写 txt）
      */
     fun saveSolveFail(context: Context, bitmap: Bitmap?, reason: String, grid: Array<IntArray>?) {
         val dir = ensureDir(context, SOLVE_FAIL_DIR) ?: return

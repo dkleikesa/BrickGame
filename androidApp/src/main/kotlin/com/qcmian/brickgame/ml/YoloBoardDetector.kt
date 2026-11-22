@@ -19,26 +19,15 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * YOLO 定位：一次推理同时出 board 框和 tile 框，再用"棋盘框 + 砖块尺寸"铺网格。
+ * YOLO 定位：一次推理同时出 board 框和 tile 框，再用"棋盘框 + 砖块尺寸"铺网格
+ * （残局时没有周期结构，但砖块和棋盘都是局部外观，检 3 块砖就够反推格距）。
  *
- * 和 OpenCV 那条链的区别：残局时棋盘上的周期结构几乎为零，投影/自相关的依据全塌了；
- * 但"这里有一块砖""这整片是棋盘"是局部外观特征，检出 3 块砖就够反推格距，板框还能
- * 独立给出范围 —— 两件事都不依赖砖块密度。
+ * 模型契约（改模型必须同步改这里）：输入 `[1,3,H,W]` float32 NCHW；
+ * 输出 `[1,6,N]`（4 框 + board/tile 两类分数，anchor-free、无 NMS）；训练用 letterbox，推理必须一致。
+ * H/W/N 在构造时从张量形状读，不写死。
  *
- * 模型契约（导出时定死，改模型必须同步改这里）：
- *   · 输入  [1, 3, H, W] float32，**NCHW**（LiteRT 导出的默认排布，不是 NHWC）
- *   · 输出  [1, 6, N]，4 个框 + 2 类分数（0=board，1=tile），anchor-free、不含 NMS
- *           N = (H/8·W/8) + (H/16·W/16) + (H/32·W/32)：1024×480 → 10080
- *   · 训练用 letterbox（等比缩放 + 灰边 114），推理必须同样处理，否则框会整体缩水
- *
- * H/W 和 N **不写死**：构造时从 .tflite 的张量形状读。换尺寸（长边 ≥1024）只要
- * 重新导出模型、把 brick_yolo.tflite 拷进 assets，这里不用改。
- *
- * 为什么是 1024 高：1080×2400 的截图缩到 640 后，一格砖只剩 ~20px，到了 stride-8
- * 的 P3 特征图上就 2~3 个像素，小砖/边缘/被悬浮窗压住的部分直接学不出来。1024 高
- * 下一格 ~32px，才够检测头分辨。
- * 为什么宽只有 480：竖屏内容按 1024 高缩放后只有 461 宽，方图 1024 有 55% 是灰边；
- * 裁到 480 宽后像素量与 640 方图相当，算力省一半，内容分辨率完全不变。
+ * 输入取 1024×480：1080×2400 缩到 640 时一格只剩 ~20px，检测头分辨不出；480 宽是因为
+ * 竖屏内容缩到 1024 高只有 461 宽，方图 55% 是灰边。
  */
 class YoloBoardDetector(context: Context) : Closeable {
 
@@ -50,13 +39,7 @@ class YoloBoardDetector(context: Context) : Closeable {
         private const val CONF = 0.25f
         private const val NMS_IOU = 0.45f
 
-        /**
-         * 训练时 tile 框**每边**内缩 6%（见 yolo_config.TILE_INSET），
-         * 所以框宽 = 0.88 格。这里除回去得到格距。
-         *
-         * 曾经写成 0.94（只算了一边），残局时 board 宽 1002 / 154 = 6.5 → 取整成 7 列，
-         * 满盘时却因为框好巧不巧偏大而凑对 —— 属于错误一直没暴露的那类 bug。
-         */
+        /** 训练时 tile 框每边内缩 6%（见 yolo_config.TILE_INSET），框宽 = 0.88 格，这里除回去得格距。 */
         private const val TILE_INSET = 0.88f
 
         private const val CLS_BOARD = 0
@@ -65,14 +48,7 @@ class YoloBoardDetector(context: Context) : Closeable {
         /** 长边下限：低于它的 .tflite 是 640 时代旧模型，直接拒绝，避免静默降级。 */
         private const val MIN_LONG_SIDE = 1024
 
-        /**
-         * 数据里出现过的棋盘布局（14x10 标准、13x10 残局裁掉空顶行、6x6 / 8x6 小盘、15x10 关卡）。
-         * 不在这里的尺寸一律记"可疑"：多留一张图，不阻断求解。
-         *
-         * 为什么需要这一条：现有判据只看残差和 board 分数，抓不到"框对了但行列算错"——
-         * 实测有一帧被算成 16x10（比真值多两行），残差、分数都正常，留档里没有任何标记，
-         * 事后只能靠人数格子才发现。
-         */
+        /** 数据里出现过的布局；不在其中的记"可疑"（残差和分数抓不到"框对但行列算错"）。 */
         private val KNOWN_LAYOUTS = setOf(
             14 to 10, 13 to 10, 15 to 10,          // 标准盘 / 残局裁掉空顶行 / 15 行关卡
             14 to 9, 13 to 9,                       // 残局再裁掉一列
@@ -89,12 +65,7 @@ class YoloBoardDetector(context: Context) : Closeable {
         val right get() = cx + w / 2f
         val bottom get() = cy + h / 2f
 
-        /**
-         * 点是否落在这个框里（[margin] 是按框宽高的外扩比例）。
-         *
-         * 用来把"棋盘外"的 tile 误检挡掉：实测 0.52 分的框会出现在关卡标题上
-         * （棋盘上方 260px），它的中心会把网格的最小二乘和残差整个带偏。
-         */
+        /** 点是否在框内（[margin] 为按宽高的外扩比例）；用来挡掉棋盘外的 tile 误检。 */
         fun contains(x: Float, y: Float, margin: Float = 0f): Boolean {
             val mx = w * margin
             val my = h * margin
@@ -108,15 +79,8 @@ class YoloBoardDetector(context: Context) : Closeable {
         .getOrNull()
 
     /**
-     * 解释器构造：GPU delegate 挂不上时**必须**回退纯 CPU。
-     *
-     * delegate 在部分老机型/驱动上会编译失败或 OOM（换输入尺寸后尤其明显），而这条
-     * 链只剩 YOLO 一个定位器（OpenCV 已删），构造一失败就整帧定位不了。CPU 慢，但
-     * 至少还能用，也能把 `Error applying delegate` 留在 logcat 里而不是静默变成
-     * "定位失败"。
-     *
-     * 返回值第二项记录**这次到底挂没挂上 GPU**：`GpuDelegate()` 创建成功不等于
-     * Interpreter 挂载成功，之前只有失败日志、没有成功日志，线上无法确认跑在哪。
+     * 解释器构造：GPU delegate 挂不上必须回退纯 CPU（部分机型/驱动会编译失败或 OOM，
+     * 而 YOLO 是唯一的定位器）。第二项记录这次到底挂没挂上 GPU。
      */
     private val backend: Pair<Interpreter, Boolean> = run {
         val gpuInterp = gpuDelegate?.let { delegate ->
@@ -228,12 +192,7 @@ class YoloBoardDetector(context: Context) : Closeable {
     /** 模型版本与耗时，控制条上要能看出这一帧到底是谁算的。 */
     val label: String = "YOLO nano ${inW}x${inH} ${if (usingGpu) "GPU" else "CPU"}"
 
-    /**
-     * 上一次 [scan] 失败的具体原因（成功时为 null）。
-     *
-     * 为什么留这个：定位失败以前在磁盘上只有一张 png，"没找到 board"和"网格判不出"看起来
-     * 一模一样，事后只能靠猜。写进同名 txt 后才说得清是模型没检出，还是被残差判据拒了。
-     */
+    /** 上一次 [scan] 失败的原因（成功时为 null），随失败帧一起落盘。 */
     @Volatile
     var lastFailure: String? = null
         private set
@@ -555,11 +514,8 @@ class YoloBoardDetector(context: Context) : Closeable {
     }
 
     /**
-     * 一条轴上的网格拟合：输入是砖块中心坐标，输出「第 0 格左/上边」和「格距」。
-     *
-     * 做法是"先按 board 框分格 → 用分到的格号做最小二乘 → 再回代"。砖心是逐块回归出来的，
-     * 比整块 board 框准得多；残局只剩几块砖时也够用（只要跨两格就能定斜率）。
-     * 拟合出的格距偏离初值超过 20% 就判定不可信，保留 board 框的结果。
+     * 单轴网格拟合：按 board 框分格 → 用格号做最小二乘 → 回代，输出第 0 格左/上边与格距。
+     * 砖心比整块 board 框准得多；格距偏离初值 >20% 视为不可信，退回 board 框的结果。
      */
     private fun fitAxis(centers: FloatArray, start: Double, step0: Double, count: Int): Pair<Double, Double> {
         if (centers.size < 2) return start to step0

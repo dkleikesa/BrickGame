@@ -16,24 +16,10 @@ import kotlin.math.roundToInt
 /**
  * 身份识别：每格裁图 → MobileNetV2 出 2369 类相似度（检索已融合）→ 取最大。
  *
- * **优先 GPU**：V2 只有 conv/dwconv/relu6/add，能被 GPU delegate 整图吃下（导出时已校验）。
- * 但 `CompatibilityList` 在部分机器（实测 Adreno 830 / Xiaomi）会因为探测不到 OpenCL 直接判
- * 不支持，所以这里**不看它的结论、照样尝试挂载**，失败由 [Interpreter] 构造时的 catch 回退 CPU。
- *
- * CPU 兜底是 XNNPACK 4 线程：实测真机一帧 140 格约 930ms（5 个 batch），是整帧的大头。
- *
- * 模型形状是硬约定：固定 batch=[BATCH]、输入 NHWC。GPU delegate 不支持动态 shape 的 resize，
- * 与其留一段"偷偷 resize 再退回 CPU"的代码，不如直接校验失败 —— 换 shape 就重导模型
- * （见 `BrickGame-Tool/export_tflite.py --batch`）。
- *
- * 空位格子直接给 0，不送模型（`class_ids[0]` 就是背景），省一批推理。
- *
- * **置信度只用来留档，不用来改判**：每格一律给 top-1 原型（相似度算出来只为诊断），
- * 哪一帧有低于 [ModelMeta.dumpSimilarity] 的格子由 [lowConfidenceCells] 报上去，
- * 上层把整帧截图存下来（见 `LowConfStore`），事后补标注重训。
- *
- * 内置多个模型（[ModelVariant]），每个变体各有一套资产与自己的留档阈值；换模型时
- * 上是**重建一份解释器**（见 `HintSession.acquireClassifier`），所以这个类本身是无状态的单份实例。
+ * - 优先 GPU：`CompatibilityList` 在部分机型会误判不支持，所以不看它、照样尝试挂载，失败回退 CPU；
+ * - 空位格子直接给 0，不送模型（`class_ids[0]` 就是背景）；
+ * - 置信度只用来留档，不改判：低于 [ModelMeta.dumpSimilarity] 的格子由 [lowConfidenceCells] 上报；
+ * - 模型形状是硬约定（固定 batch、NHWC），GPU delegate 不支持 resize，换 shape 就重导模型。
  */
 class TfliteTileClassifier private constructor(
     private val interpreter: Interpreter,
@@ -58,13 +44,7 @@ class TfliteTileClassifier private constructor(
 
     private val cropper = CellCropper(img)
 
-    /**
-     * 裁格并行：135 格串行要 200ms，主要开销是一次次 JNI + resize。
-     *
-     * CellCropper 内部复用像素缓冲，不能跨线程共享，所以每线程各持一份（ThreadLocal）。
-     * 目标数组按格号分片写入，互不重叠，不需要额外同步。
-     */
-    /** 裁格线程：GPU 推理时 CPU 是空的，按核心数铺满（上限 8，再多只会抢内存带宽）。 */
+    /** 裁格线程：GPU 推理时 CPU 空着，按核心数铺满（上限 8）；裁格器每线程各一份。 */
     private val cropThreads = minOf(8, Runtime.getRuntime().availableProcessors())
     private val cropPool = java.util.concurrent.Executors.newFixedThreadPool(cropThreads) { r ->
         Thread(r, "brick-crop").apply { isDaemon = true }
@@ -180,8 +160,7 @@ class TfliteTileClassifier private constructor(
             searchNs += System.nanoTime() - tSearch
         }
         writeLabels(labels, targets, bestClass)
-        // 阈值来自这个模型自己的契约（见 ModelMeta.dumpSimilarity）：两个模型的相似度分布不同，
-        // 共用一个常量会让其中一个的留档量跑偏。
+        // 阈值取各自模型契约里的（两个模型相似度分布不同，共用常量会让留档量跑偏）
         lastLowConfidence = targets.filter { similarity[it] < dumpSimilarity }.map { it to similarity[it] }
         val searchName = if (fused) "取最大" else "检索"
         lastPhases = listOf(
@@ -195,23 +174,14 @@ class TfliteTileClassifier private constructor(
 
     override fun phaseTimings(): List<Pair<String, Long>> = lastPhases
 
-    /**
-     * 把识别结果写回格子：**一律采信 top-1 原型**，运行时不做置信度判断。
-     *
-     * 曾经对低分格子做过"帧内找最像的格子纠错 / 否则给唯一未知号"的处理，结果是把真结果藏了起来
-     * —— 低分格照样有 top-1，直接给出来更透明；哪一帧没把握由 [lowConfidenceCells] 报给上层，
-     * 由上层把整帧截图留档（事后补标注重训），而不是在运行时改判。
-     */
+    /** 一律采信 top-1，运行时不按置信度改判（低分只由 [lowConfidenceCells] 报给上层留档）。 */
     private fun writeLabels(labels: IntArray, targets: List<Int>, bestClass: IntArray) {
         for (i in targets.indices) labels[targets[i]] = bestClass[i]
     }
 
     /**
-     * 上一帧"模型没把握"的格子（行优先序号 → 相似度百分制，只含送过模型的格子）。
-     *
-     * 阈值是**这个模型自己契约里的** `dumpSimilarity`（见 [ModelMeta]）：large 上约 84、
-     * small 上约 85 —— 数值接近但含义不同，各自对应自己距离分布里"基本可判为未知"的那条线。
-     * 运行时不改判，只用来决定"这一帧要不要留档"，见 `HintSession.dumpLowConfidence`。
+     * 上一帧模型没把握的格子（行优先序号 → 相似度百分制）。
+     * 阈值取各自模型契约里的 `dumpSimilarity`；只决定这一帧要不要留档，运行时不改判。
      */
     override fun lowConfidenceCells(): List<Pair<Int, Int>> = lastLowConfidence
 
@@ -232,25 +202,9 @@ class TfliteTileClassifier private constructor(
         private const val DEFAULT_THREADS = 4
 
         /**
-         * 是否优先挂 GPU delegate。**当前是关的**，原因是一次真机实测（见下），不是猜的。
-         *
-         * 2026-10-15，Redmi K30 Pro（骁龙 865 / Adreno 650）、`brick_embedder.tflite` 160x160 batch32：
-         * ```
-         * Replacing 39 out of 162 node(s) with delegate (TfLiteGpuDelegateV2), yielding 3 partitions
-         * Replacing 110 out of 124 node(s) with delegate (TfLiteXNNPackDelegate), yielding 25 partitions
-         * ```
-         * 也就是说 GPU 只吃下 **24% 的算子**，整图被切成 3 个 GPU 分区 + 25 个 CPU 分区，
-         * 每次 `run` 都要在 CPU↔GPU 之间来回搬中间张量。实测推理 8121ms/帧
-         * （占整帧 11.3s 的 72%）。连续三帧都是 9.4s 量级，**不是首次执行的预热**。
-         *
-         * 关掉 GPU 走纯 CPU 更慢（推理 9486ms），因为这台机器上我们的进程只拿到
-         * **约 1 个核**的算力：整帧 12s 挂钟里进程只消耗 12.9s CPU（`Cpus_allowed_list: 0-3`
-         * 允许 4 个大核，`setNumThreads(4)` 也设了，但图被切成 29 段后并行度全丢）。
-         * 对照：同一个 tflite 在 Mac 上 4 线程只花 47.9ms 挂钟 / 161.7ms CPU = **3.38 核**。
-         *
-         * 结论：**必须靠 GPU**（CPU 这条路算力不够，物理下限就有 0.5~0.7s/帧）。
-         * 但这个模型在 2.16.1 的 GPU delegate 上只覆盖 24%，两者都慢的根因是同一个
-         * ——"图被切碎"。下一步是换 GPU 友好的图（升级 LiteRT / 换骨干），不是调这里。
+         * 是否优先挂 GPU delegate。真机实测（Redmi K30 Pro，160x160 batch32）GPU 只吃下 24% 算子，
+         * 图被切成 3 个 GPU + 25 个 CPU 分区，推理 8.1s/帧；纯 CPU 更慢（9.5s）——两者都慢的根因是
+         * "图被切碎"，要换 GPU 友好的图（升级 LiteRT / 换骨干），不是调这里。
          */
         private const val PREFER_GPU = true
 
@@ -267,12 +221,7 @@ class TfliteTileClassifier private constructor(
             if (PREFER_GPU) "GPU delegate（不支持时回退 CPU $DEFAULT_THREADS 线程）"
             else "CPU（XNNPACK $DEFAULT_THREADS 线程）"
 
-        /**
-         * 加载一个变体。每次调用都新建一份解释器与缓冲 —— 切换模型时**先把旧的关掉**，
-         * 两个模型同时在内存里要多占一份图 + 2.4MB 原型，没必要。
-         *
-         * @param variant 用哪套资产（见 [ModelVariant] 与 `BrickGame-Tool/variants.py` 的约定）。
-         */
+        /** 加载一个变体：每次新建解释器与缓冲，切换前必须先把旧的 close 掉。 */
         fun load(context: Context, variant: ModelVariant = ModelVariant.DEFAULT): TfliteTileClassifier {
             val meta = ModelAssets.readMeta(context, variant)
             // 融合了检索的模型不需要单独的原型库（省 2.4MB 的读盘与解析）
