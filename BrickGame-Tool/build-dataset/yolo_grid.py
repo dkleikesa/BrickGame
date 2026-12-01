@@ -23,6 +23,9 @@ sys.path.insert(0, _ROOT)                       # 为了 import yolo_config
 from yolo_config import CONF, TILE_INSET, predict_kwargs  # noqa: E402
 
 DEFAULT_WEIGHTS = os.path.join(_ROOT, "runs", "brick", "weights", "best.pt")
+
+# 候选网格越出棋盘框 1px 折算成多少 px 的残差（与 YoloBoardDetector.OVERFLOW_WEIGHT 一致）。
+OVERFLOW_WEIGHT = 2.0
 # 新机器/新克隆还没有 runs/ 时，用仓库里已经打进 APK 的那份模型兜底 ——
 # 不然"切新截图"这一步会因为找不到 .pt 直接卡死。
 ASSET_WEIGHTS = os.path.join(os.path.dirname(_ROOT), "androidApp", "src", "main", "assets",
@@ -53,22 +56,40 @@ def _load(weights: str):
 
 
 def _fit_axis(centers, start, step0, count):
-    """一维最小二乘：返回（第 0 格左/上边, 格距）。"""
+    """一维最小二乘：按初值分格 → 拟合 → 用拟合结果**重分格**再拟合（最多 3 轮）。
+
+    为什么要迭代：初值来自棋盘框等分，行列数猜大一格时初值偏了近一个格距，一轮拟合会把
+    相邻两行砖并到同一个格号上，最小二乘被重复格号带偏 —— 正确解（14 行的盘面）残差被抬到
+    15px，反而输给多算一行的方案。迭代后正确解回到 1px（见 YoloBoardDetector.fitAxis）。
+    """
     if len(centers) < 2:
         return start, step0
-    idx = np.round((np.array(centers) - start) / step0 - 0.5).astype(int)
-    keep = [(c, i) for c, i in zip(centers, idx) if 0 <= i < count]
-    if len({i for _, i in keep}) < 2:
-        return start, step0
-    cs = np.array([c for c, _ in keep]); ids = np.array([i for _, i in keep], float)
-    den = len(cs) * (ids ** 2).sum() - ids.sum() ** 2
-    if den == 0:
-        return start, step0
-    step = (len(cs) * (ids * cs).sum() - ids.sum() * cs.sum()) / den
-    if step < step0 * 0.8 or step > step0 * 1.2:
-        return start, step0
-    center0 = (cs.sum() - step * ids.sum()) / len(cs)
+    step, center0 = step0, start + step0 / 2.0        # 第 0 格中心
+    for _ in range(3):
+        idx = np.round((np.array(centers) - center0) / step).astype(int)
+        keep = [(c, i) for c, i in zip(centers, idx) if 0 <= i < count]
+        if len({i for _, i in keep}) < 2:
+            return start, step0
+        cs = np.array([c for c, _ in keep]); ids = np.array([i for _, i in keep], float)
+        den = len(cs) * (ids ** 2).sum() - ids.sum() ** 2
+        if den == 0:
+            return start, step0
+        new_step = (len(cs) * (ids * cs).sum() - ids.sum() * cs.sum()) / den
+        if new_step < step0 * 0.8 or new_step > step0 * 1.2:
+            return start, step0
+        new_center0 = (cs.sum() - new_step * ids.sum()) / len(cs)
+        done = abs(new_step - step) < 0.01 and abs(new_center0 - center0) < 0.01
+        step, center0 = new_step, new_center0
+        if done:
+            break
     return center0 - step / 2.0, step
+
+
+def _overflow(lx, sx, cols, ty, sy, rows, board) -> float:
+    """网格越出棋盘框的像素合计（0 = 完全在框内）。越界只可能是行列数多算了一行/列。"""
+    x1, y1, x2, y2 = board
+    return (max(0.0, x1 - lx) + max(0.0, lx + cols * sx - x2)
+            + max(0.0, y1 - ty) + max(0.0, ty + rows * sy - y2))
 
 
 def grid_of(img: np.ndarray, weights: str = "", conf: float = CONF):
@@ -135,12 +156,18 @@ def grid_of(img: np.ndarray, weights: str = "", conf: float = CONF):
                 mask = keep
             if mask.sum() < need:
                 continue
-            score = float(res[mask].max())
+            # 评分 = 残差 + 越界像素×2。多算一行时多出的那行是空的（没有砖去否定它），
+            # 砖心反而对齐得更"好"（实测 15 行 0.7px vs 正确 14 行 1.0px），只有"格线越出
+            # 棋盘框 17px、压在没有砖的草地上"这条物理约束能把它判负。
+            raw = float(res[mask].max())
+            score = raw + OVERFLOW_WEIGHT * _overflow(lx, sx, cols, ty, sy, rows, (x1, y1, x2, y2))
             if best is None or score < best[0]:
-                best = (score, lx, sx, ty, sy, rows, cols)
-    if best is None or best[0] > pitch * 0.35:
+                best = (score, raw, lx, sx, ty, sy, rows, cols)
+    # 收尾闸门仍只看残差：越界已经进了候选评分，这里再卡一次会把"棋盘框略小于底板"
+    # 的正常帧也丢掉（端侧 YoloBoardDetector 保持同一口径）。
+    if best is None or best[1] > pitch * 0.35:
         return None
-    res_max, lx, sx, ty, sy, rows, cols = best
+    _, res_max, lx, sx, ty, sy, rows, cols = best
     xl = np.linspace(lx, lx + cols * sx, cols + 1)
     yl = np.linspace(ty, ty + rows * sy, rows + 1)
     return xl, yl, rows, cols

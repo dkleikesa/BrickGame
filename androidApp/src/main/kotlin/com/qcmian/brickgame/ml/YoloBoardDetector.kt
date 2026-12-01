@@ -42,6 +42,9 @@ class YoloBoardDetector(context: Context) : Closeable {
         /** 训练时 tile 框每边内缩 6%（见 yolo_config.TILE_INSET），框宽 = 0.88 格，这里除回去得格距。 */
         private const val TILE_INSET = 0.88f
 
+        /** 候选网格越出棋盘框 1px 相当于多少 px 的残差（越界只可能是行列数算错，权重给足）。 */
+        private const val OVERFLOW_WEIGHT = 2f
+
         private const val CLS_BOARD = 0
         private const val CLS_TILE = 1
         private const val NUM_CLASSES = 2
@@ -53,6 +56,7 @@ class YoloBoardDetector(context: Context) : Closeable {
             14 to 10, 13 to 10, 15 to 10,          // 标准盘 / 残局裁掉空顶行 / 15 行关卡
             14 to 9, 13 to 9,                       // 残局再裁掉一列
             8 to 8, 8 to 6, 6 to 6,                 // 小盘
+            10 to 8,                                // 8 列宽格关卡（真机 1080x2400 实测，格距 125）
         )
     }
 
@@ -348,6 +352,9 @@ class YoloBoardDetector(context: Context) : Closeable {
             if (tiles.size < 3) add("只检出 ${tiles.size} 块砖")
             // 行列数跑出已知布局：残差和 board 分数都可能正常，但格子整体错位（实测 16x10）
             if ((rows to cols) !in KNOWN_LAYOUTS) add("布局 ${rows}x${cols} 不在已知集合")
+            // 格线压到棋盘框外 = 行列数多半多算了一行/列（框内是底板，框外是草地/UI）
+            val over = overflowOf(grid, board)
+            if (over > stepX * 0.1f) add("网格越出棋盘框 ${over.roundToInt()}px")
         }.takeIf { it.isNotEmpty() }?.joinToString("、")
         val tileSide = if (tiles.isNotEmpty()) {
             tiles.map { (it.w + it.h) / 2f }.sorted()[tiles.size / 2]
@@ -403,15 +410,20 @@ class YoloBoardDetector(context: Context) : Closeable {
 
         // 行列数各试 ±1：残局时 board 框会缩一点，14 行就被算成 13 行，格线整体错一格
         // （实测残差 104px ≈ 一个 pitch，随后执行必然"坐标越界"）。
-        // 用"砖块中心到最近格中心"的残差挑最优，残差过大说明怎么排都对不上，这一帧直接放弃。
+        // 评分 = 残差 + 越界像素×2，残差过大说明怎么排都对不上，这一帧直接放弃。
         var best: Grid? = null
+        var bestScore = Float.MAX_VALUE
         for (dr in -1..1) {
             for (dc in -1..1) {
                 val rows = baseRows + dr
                 val cols = baseCols + dc
                 if (rows !in 6..20 || cols !in 6..16) continue
                 val g = fitGrid(board, tiles, rows, cols)
-                if (best == null || g.residual < best.residual) best = g
+                val score = scoreOf(g, board)
+                if (score < bestScore) {
+                    bestScore = score
+                    best = g
+                }
             }
         }
         var pick = best
@@ -430,7 +442,10 @@ class YoloBoardDetector(context: Context) : Closeable {
         if (expected != null && (pick.rows != expected.rows || pick.cols != expected.cols)) {
             val locked = fitGrid(board, tiles, expected.rows, expected.cols)
             val tolerance = max(pick.residual * 1.5f, pick.residual + pitch * 0.08f)
-            if (locked.residual <= tolerance && locked.residual <= pitch * 0.35f) {
+            // 还要"不比当前解更越界"：上一帧若是多算了一行，它的残差照样很小，只看残差会把
+            // 这个错的行列数一直锁住（格线压在棋盘上方的草地上）。
+            val notWorse = overflowOf(locked, board) <= overflowOf(pick, board) + pitch * 0.1f
+            if (locked.residual <= tolerance && locked.residual <= pitch * 0.35f && notWorse) {
                 Log.i(
                     TAG,
                     "行列数 ${pick.rows}x${pick.cols} → 沿用上一帧 ${expected.rows}x${expected.cols}" +
@@ -449,7 +464,7 @@ class YoloBoardDetector(context: Context) : Closeable {
                     " pitch=${pitch.roundToInt()} base=${baseRows}x${baseCols}" +
                     " best=${pick.rows}x${pick.cols} step=${pick.stepX.roundToInt()}/${pick.stepY.roundToInt()}" +
                     " 原点=(${pick.left.roundToInt()},${pick.top.roundToInt()})" +
-                    " 超限砖=$over/${tiles.size}",
+                    " 越界=${overflowOf(pick, board).roundToInt()}px 超限砖=$over/${tiles.size}",
             )
             return null
         }
@@ -494,6 +509,25 @@ class YoloBoardDetector(context: Context) : Closeable {
         return worst
     }
 
+    /**
+     * 候选网格评分：残差 + 越出棋盘框的像素 ×[OVERFLOW_WEIGHT]。
+     *
+     * 只看残差不够：棋盘是多算一行时，砖心仍能一一对齐（多出的那行是空的，没有砖去否定它），
+     * 残差反而比正确方案更小 —— 实测 14 行的盘面被算成 15 行，15 行残差 0.7px、14 行 1.0px，
+     * 而 15 行的格线顶到棋盘框上方 17px、压在没有砖的草地上（"最上面那行明显不是砖块"）。
+     * 格线越出棋盘框在物理上不可能，所以按像素计入评分把它压下去。
+     */
+    private fun scoreOf(g: Grid, board: Box): Float = g.residual + OVERFLOW_WEIGHT * overflowOf(g, board)
+
+    /** 拟合出的网格越出棋盘框的像素合计（左+右+上+下；0 = 完全在框内）。 */
+    private fun overflowOf(g: Grid, board: Box): Float {
+        val overX = max(0f, board.left - g.left.toFloat()) +
+            max(0f, (g.left + g.cols * g.stepX).toFloat() - board.right)
+        val overY = max(0f, board.top - g.top.toFloat()) +
+            max(0f, (g.top + g.rows * g.stepY).toFloat() - board.bottom)
+        return overX + overY
+    }
+
     /** 一块砖的中心到它所在格中心的距离。 */
     private fun distanceTo(g: Grid, box: Box): Float {
         val c = ((box.cx - g.left) / g.stepX).toInt().coerceIn(0, g.cols - 1)
@@ -514,24 +548,38 @@ class YoloBoardDetector(context: Context) : Closeable {
     }
 
     /**
-     * 单轴网格拟合：按 board 框分格 → 用格号做最小二乘 → 回代，输出第 0 格左/上边与格距。
-     * 砖心比整块 board 框准得多；格距偏离初值 >20% 视为不可信，退回 board 框的结果。
+     * 单轴网格拟合：按初值分格 → 用格号做最小二乘 → 用拟合结果**重分格**再拟合（最多 3 轮）。
+     * 输出第 0 格左/上边与格距。砖心比整块 board 框准得多；格距偏离初值 >20% 视为不可信，
+     * 退回 board 框的结果。
+     *
+     * 为什么要迭代：初值是从棋盘框等分来的（board.h/rows），行列数只要猜大一格，初值就偏了近
+     * 一个格距，一轮拟合会把相邻两行砖并到同一个格号上 —— 最小二乘被这组重复格号带偏，
+     * 正确解（14 行）的残差被抬到 15px，反而输给多算一行（残差 1px）。迭代后正确解回到 1px。
      */
     private fun fitAxis(centers: FloatArray, start: Double, step0: Double, count: Int): Pair<Double, Double> {
         if (centers.size < 2) return start to step0
-        val idx = centers.map { ((it - start) / step0 - 0.5).roundToInt() }
-        val keep = idx.indices.filter { idx[it] in 0 until count }
-        if (keep.map { idx[it] }.distinct().size < 2) return start to step0
-        val m = keep.size.toDouble()
-        val sumI = keep.sumOf { idx[it].toDouble() }
-        val sumC = keep.sumOf { centers[it].toDouble() }
-        val sumIC = keep.sumOf { idx[it].toDouble() * centers[it] }
-        val sumII = keep.sumOf { (idx[it] * idx[it]).toDouble() }
-        val den = m * sumII - sumI * sumI
-        if (den == 0.0) return start to step0
-        val step = (m * sumIC - sumI * sumC) / den
-        if (step < step0 * 0.8 || step > step0 * 1.2) return start to step0
-        val center0 = (sumC - step * sumI) / m
+        var step = step0
+        var center0 = start + step0 / 2.0                  // 第 0 格中心
+        for (round in 0 until 3) {
+            val idx = centers.map { ((it - center0) / step).roundToInt() }
+            val keep = idx.indices.filter { idx[it] in 0 until count }
+            if (keep.map { idx[it] }.distinct().size < 2) return start to step0
+            val m = keep.size.toDouble()
+            val sumI = keep.sumOf { idx[it].toDouble() }
+            val sumC = keep.sumOf { centers[it].toDouble() }
+            val sumIC = keep.sumOf { idx[it].toDouble() * centers[it] }
+            val sumII = keep.sumOf { (idx[it] * idx[it]).toDouble() }
+            val den = m * sumII - sumI * sumI
+            if (den == 0.0) return start to step0
+            val newStep = (m * sumIC - sumI * sumC) / den
+            if (newStep < step0 * 0.8 || newStep > step0 * 1.2) return start to step0
+            val newCenter0 = (sumC - newStep * sumI) / m
+            val converged = kotlin.math.abs(newStep - step) < 0.01 &&
+                kotlin.math.abs(newCenter0 - center0) < 0.01
+            step = newStep
+            center0 = newCenter0
+            if (converged || round == 2) break
+        }
         return (center0 - step / 2.0) to step
     }
 
